@@ -1,0 +1,884 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 5bc4fc5e0..eb8168008 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -764,5 +764,6 @@ dependencies {
+     debugImplementation(libs.androidx.compose.ui.test.manifest)
+ }
+ 
++apply(from = "seekpreview.gradle") // Nuvio fork: Seekr seek-preview thumbnails
+ apply(from = "autosync.gradle") // AutoSync: audio subtitle sync fallback (sherpa-onnx)
+ apply(from = "generated.gradle") // Nuvio fork: generated subtitles (ML Kit translation)
+diff --git a/app/seekpreview.gradle b/app/seekpreview.gradle
+new file mode 100644
+index 000000000..66175e8df
+--- /dev/null
++++ b/app/seekpreview.gradle
+@@ -0,0 +1,4 @@
++// Nuvio fork: seek-preview thumbnails (seekr.tv client), ported from NuvioTV-Reshaped.
++dependencies {
++    implementation "tv.seekr:seekr-compose:0.2.0"
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerAutomaticSubtitleSync.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerAutomaticSubtitleSync.kt
+index 0bced870b..f20da890b 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerAutomaticSubtitleSync.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerAutomaticSubtitleSync.kt
+@@ -188,6 +188,7 @@ internal fun PlayerRuntimeController.maybeRunAutomaticSubtitleSync(
+     // language that does, even when the user picked it.
+     audioFallback?.arm()
+ 
++    val syncStatusRun = AutoSyncSyncedSubtitle.start(selectedUrl)
+     automaticSubtitleSyncJob = scope.launch {
+         launch {
+             val body = try {
+@@ -435,12 +436,10 @@ internal fun PlayerRuntimeController.maybeRunAutomaticSubtitleSync(
+             )
+             showAutoSyncToast(
+                 AutoSyncBubbleKind.Success,
+-                context.getString(
+-                    when {
+-                        chosenSubtitle.url != selectedUrl -> R.string.autosync_toast_synced_replaced
+-                        withinToleranceMs != null -> R.string.autosync_toast_in_sync
+-                        else -> R.string.autosync_toast_synced
+-                    },
++                context.autoSyncDoneMessage(
++                    replaced = chosenSubtitle.url != selectedUrl,
++                    inSync = withinToleranceMs != null,
++                    shiftMs = timeline.alignmentInterceptMs,
+                 ),
+             )
+         } catch (cancel: CancellationException) {
+@@ -457,7 +456,22 @@ internal fun PlayerRuntimeController.maybeRunAutomaticSubtitleSync(
+             showAutoSyncToast(AutoSyncBubbleKind.Failure, context.getString(R.string.reshaped_autosync_toast_failed))
+         }
+     }.also { job ->
+-        job.invokeOnCompletion { selectedBodyDeferred.complete(null) }
++        job.invokeOnCompletion {
++            selectedBodyDeferred.complete(null)
++            AutoSyncSyncedSubtitle.end(syncStatusRun)
++            // The run turned the text renderer off for the sidecar. If it ended with no sidecar
++            // showing but a subtitle still selected, turn it back on so the subtitle is not hidden.
++            scope.launch(Dispatchers.Main.immediate) {
++                val ui = _uiState.value
++                val hasSelection = ui.selectedAddonSubtitle != null || ui.selectedSubtitleTrackIndex >= 0
++                val exo = _exoPlayer
++                if (exo != null && hasSelection && activeSidecarSubtitleKey == null) {
++                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
++                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
++                        .build()
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -494,6 +508,7 @@ private fun PlayerRuntimeController.runMpvAutomaticSubtitleSync(
+         .distinctBy { it.url }
+     val candidateByUrl = candidatesAtStart.associateBy { it.url }
+ 
++    val mpvStatusRun = AutoSyncSyncedSubtitle.start(selectedUrl)
+     automaticSubtitleSyncJob = scope.launch {
+         fun streamUnchanged(): Boolean =
+             currentStreamUrl == sourceUrlAtStart && isUsingMpvEngine()
+@@ -585,12 +600,10 @@ private fun PlayerRuntimeController.runMpvAutomaticSubtitleSync(
+             AutoSyncSyncedSubtitle.mark(chosenSubtitle.url)
+             showAutoSyncToast(
+                 AutoSyncBubbleKind.Success,
+-                context.getString(
+-                    when {
+-                        chosenSubtitle.url != selectedUrl -> R.string.autosync_toast_synced_replaced
+-                        withinTolerance -> R.string.autosync_toast_in_sync
+-                        else -> R.string.autosync_toast_synced
+-                    },
++                context.autoSyncDoneMessage(
++                    replaced = chosenSubtitle.url != selectedUrl,
++                    inSync = withinTolerance,
++                    shiftMs = resolved.timeline.alignmentInterceptMs,
+                 ),
+             )
+             Log.d(
+@@ -609,7 +622,7 @@ private fun PlayerRuntimeController.runMpvAutomaticSubtitleSync(
+                 showAutoSyncToast(AutoSyncBubbleKind.Failure, context.getString(R.string.reshaped_autosync_toast_failed))
+             }
+         }
+-    }
++    }.also { job -> job.invokeOnCompletion { AutoSyncSyncedSubtitle.end(mpvStatusRun) } }
+ }
+ 
+ /**
+@@ -666,3 +679,12 @@ private fun Context.buildAutoSyncFailureToast(analysisOutcome: AutoSyncAnalysisO
+             -> R.string.reshaped_autosync_toast_failed
+         },
+     )
++
++
++private fun Context.autoSyncDoneMessage(replaced: Boolean, inSync: Boolean, shiftMs: Double): String {
++    if (inSync) return getString(R.string.autosync_toast_in_sync)
++    val base = getString(if (replaced) R.string.autosync_toast_synced_replaced else R.string.autosync_toast_synced)
++    if (kotlin.math.abs(shiftMs) < 50.0) return base
++    val shift = java.lang.String.format(java.util.Locale.US, "%+.1f s", shiftMs / 1000.0)
++    return getString(R.string.autosync_toast_shift_suffix, base, shift)
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt
+index e1d2c5d14..32c4967fa 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt
+@@ -5,6 +5,7 @@
+ 
+ package com.nuvio.tv.ui.screens.player
+ 
++import com.nuvio.tv.ui.screens.player.autosync.bubble.AutoSyncBubbleToastHost
+ import androidx.compose.runtime.mutableStateMapOf
+ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.ui.layout.onSizeChanged
+@@ -1594,8 +1595,7 @@ fun PlayerScreen(
+             )
+         }
+ 
+-        // AutoSync progress shows inside the subtitles panel (AutoSyncStatusIndicator),
+-        // matching upstream — no player-level HUD or bubble here.
++        AutoSyncBubbleToastHost(controlsVisible = uiState.showControls)
+ 
+         // Torrent stats overlay (top-right corner)
+         TorrentOverlay(
+@@ -3828,9 +3828,10 @@ private fun BoxScope.SeekPreviewThumbnail(
+     controller: com.nuvio.tv.ui.screens.player.seekpreview.SeekPreviewController?,
+     scrubbing: Boolean,
+     fraction: Float,
+-    liftDp: Int
++    liftDp: Int,
++    seekrFrame: androidx.compose.ui.graphics.ImageBitmap? = null
+ ) {
+-    val shown = controller?.frame ?: return
++    val shownBitmap = seekrFrame ?: controller?.frame?.bitmap ?: return
+     if (!scrubbing) return
+     BoxWithConstraints(
+         modifier = Modifier
+@@ -3845,7 +3846,7 @@ private fun BoxScope.SeekPreviewThumbnail(
+         val thumbWidth = 240.dp
+         val thumbHeight = 135.dp
+         androidx.compose.foundation.Image(
+-            bitmap = shown.bitmap,
++            bitmap = shownBitmap,
+             contentDescription = null,
+             contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+             modifier = Modifier
+@@ -3882,7 +3883,8 @@ internal fun PlayerControlsProgressBarHost(
+     // Seek Thumbnails (System B) is on, System B's bubble takes the same spot. A wins as soon
+     // as its frame is ready, so the two never render together; with both off nothing shows.
+     val seekThumbSettings by com.nuvio.tv.livetv.thumbs.SeekThumbSettings.values.collectAsState()
+-    val previewFrame = previewController?.frame
++    val seekrFrame = com.nuvio.tv.ui.screens.player.seekpreview.rememberSeekrFrame(viewModel, scrubPosition, playbackTimeline.duration, playbackTimeline.isLive)
++    val previewFrame = previewController?.frame ?: seekrFrame
+     val seekThumbPosition = scrubPosition?.takeIf { seekThumbSettings.enabled && previewFrame == null }
+ 
+     Box(modifier = Modifier.fillMaxWidth()) {
+@@ -3911,7 +3913,8 @@ internal fun PlayerControlsProgressBarHost(
+             controller = previewController,
+             scrubbing = scrubPosition != null,
+             fraction = if (playbackTimeline.duration > 0L) playbackTimeline.currentPosition.toFloat() / playbackTimeline.duration.toFloat() else 0f,
+-            liftDp = 36
++            liftDp = 36,
++            seekrFrame = seekrFrame
+         )
+         seekThumbPosition?.let { position ->
+             com.nuvio.tv.livetv.thumbs.SeekThumbAbove(
+@@ -4353,7 +4356,8 @@ private fun SeekOverlay(
+     showRemaining: Boolean = false,
+     thumbVisible: Boolean = false,
+     previewController: com.nuvio.tv.ui.screens.player.seekpreview.SeekPreviewController? = null,
+-    scrubbing: Boolean = false
++    scrubbing: Boolean = false,
++    seekrFrame: androidx.compose.ui.graphics.ImageBitmap? = null
+ ) {
+     Column(
+         modifier = Modifier
+@@ -4374,7 +4378,7 @@ private fun SeekOverlay(
+                 // Live TV fork: this overlay only shows while seeking. When both systems are on,
+                 // the seek-bar preview's frame wins and Seek Thumbnails only fill the gap, so
+                 // the two bubbles never render together.
+-                val previewFrame = previewController?.frame
++                val previewFrame = previewController?.frame ?: seekrFrame
+                 com.nuvio.tv.livetv.thumbs.SeekThumbAbove(
+                     owner = com.nuvio.tv.livetv.thumbs.SeekThumbs.Owner.MAIN,
+                     positionMs = currentPosition,
+@@ -4387,7 +4391,8 @@ private fun SeekOverlay(
+                     controller = previewController,
+                     scrubbing = scrubbing,
+                     fraction = if (duration > 0) currentPosition.toFloat() / duration else 0f,
+-                    liftDp = 36
++                    liftDp = 36,
++                    seekrFrame = seekrFrame
+                 )
+             }
+ 
+@@ -4427,6 +4432,12 @@ private fun SeekOverlayHost(viewModel: PlayerViewModel, chapters: List<PlayerCha
+     // Nuvio fork: this overlay only composes while the quick-seek UI is up, so "thumbVisible"
+     // is just the Seek Thumbnails setting — SeekThumbAbove hides itself when it is off.
+     val seekThumbSettings by com.nuvio.tv.livetv.thumbs.SeekThumbSettings.values.collectAsState()
++    val seekrFrame = com.nuvio.tv.ui.screens.player.seekpreview.rememberSeekrFrame(
++        viewModel,
++        scrubPosition,
++        playbackTimeline.duration,
++        playbackTimeline.isLive
++    )
+ 
+     SeekOverlay(
+         currentPosition = playbackTimeline.currentPosition,
+@@ -4436,7 +4447,8 @@ private fun SeekOverlayHost(viewModel: PlayerViewModel, chapters: List<PlayerCha
+         showRemaining = uiState.showRemainingDuration,
+         thumbVisible = seekThumbSettings.enabled,
+         previewController = previewController,
+-        scrubbing = scrubPosition != null
++        scrubbing = scrubPosition != null,
++        seekrFrame = seekrFrame
+     )
+ }
+ 
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/BoundedSeekrTrack.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/BoundedSeekrTrack.kt
+new file mode 100644
+index 000000000..1f383932a
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/BoundedSeekrTrack.kt
+@@ -0,0 +1,178 @@
++package com.nuvio.tv.ui.screens.player.seekpreview
++
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import java.util.concurrent.ConcurrentHashMap
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import tv.seekr.previews.android.SeekrThumbnail
++import tv.seekr.previews.core.PreviewTrack
++import tv.seekr.previews.core.SeekrContent
++import tv.seekr.previews.core.SeekrPreviews
++import tv.seekr.previews.core.SeekrTile
++
++/**
++ * Stands in for the Seekr library's `Seekr`/`SeekrTrack` pair with the same API, but with memory
++ * bounded for 2 GB TVs.
++ *
++ * The library decodes every sprite sheet of a title at playback start and keeps all of them as
++ * full-size bitmaps for the whole session (its `maxCachedSheets` argument is ignored), which is
++ * over 100 MB on a long film. Here every sheet is still downloaded at the same moment, but kept
++ * as its compressed bytes; only the sheet in use and its neighbours stay decoded, and the
++ * neighbours are decoded ahead so stepping across a sheet boundary finds them ready. Tiles are
++ * cropped from the same ARGB_8888 sheets as before, so thumbnails look the same.
++ */
++internal object BoundedSeekr {
++    /** One client for every title, so connections are pooled rather than rebuilt per film. */
++    private val http: OkHttpClient by lazy { OkHttpClient() }
++
++    suspend fun loadTrack(apiKey: String, content: SeekrContent, durationMs: Long): BoundedSeekrTrack? {
++        val track = SeekrPreviews.create(apiKey, httpClient = http).loadTrack(content, durationMs) ?: return null
++        return BoundedSeekrTrack(track, BoundedSheetCache(http, track.sheetUrls.toList()))
++    }
++}
++
++class BoundedSeekrTrack internal constructor(
++    private val track: PreviewTrack,
++    private val sheets: BoundedSheetCache,
++) {
++    val isEmpty: Boolean get() = track.isEmpty
++    val sourceDurationMs: Long get() = track.sourceDurationMs
++    val scale: Double get() = track.scale
++
++    var offsetMs: Long
++        get() = track.offsetMs
++        set(value) {
++            track.offsetMs = value
++        }
++
++    /** Downloads every sheet in parallel, as the library does, keeping them compressed. */
++    suspend fun prefetchSheets() = sheets.downloadAll()
++
++    /** Decodes the sheet around [positionMs] and its neighbours ahead of the first scrub. */
++    fun warm(positionMs: Long) {
++        track.tileAt(positionMs)?.let { sheets.warm(it.sheetUrl) }
++    }
++
++    suspend fun thumbnailAt(positionMs: Long): Bitmap? {
++        val tile = track.tileAt(positionMs) ?: return null
++        return cropTile(tile)
++    }
++
++    suspend fun thumbnailFor(positionMs: Long): SeekrThumbnail? {
++        val cue = track.cueAt(positionMs) ?: return null
++        val bitmap = cropTile(cue.tile) ?: return null
++        return SeekrThumbnail(bitmap = bitmap, cueStartMs = cue.startMs, cueEndMs = cue.endMs)
++    }
++
++    // Same crop as the library's SeekrTrack.
++    private suspend fun cropTile(tile: SeekrTile): Bitmap? {
++        val sheet = sheets.get(tile.sheetUrl) ?: return null
++        val tileW = tile.w.takeIf { it > 0 } ?: 320
++        val tileH = tile.h.takeIf { it > 0 } ?: 180
++        val x = tile.x.coerceIn(0, (sheet.width - 1).coerceAtLeast(0))
++        val y = tile.y.coerceIn(0, (sheet.height - 1).coerceAtLeast(0))
++        val w = tileW.coerceAtMost((sheet.width - x).coerceAtLeast(1))
++        val h = tileH.coerceAtMost((sheet.height - y).coerceAtLeast(1))
++        return runCatching { Bitmap.createBitmap(sheet, x, y, w, h) }.getOrNull()
++    }
++}
++
++/**
++ * Compressed bytes for every sheet, decoded bitmaps for at most [MAX_DECODED] of them. A cropped
++ * tile is its own copy, so evicting a sheet never affects a thumbnail on screen; evicted sheets
++ * are left to the garbage collector rather than recycled.
++ */
++internal class BoundedSheetCache(
++    private val http: OkHttpClient,
++    /** Sheets in timeline order, so the ones either side of a sheet are its neighbours. */
++    private val urls: List<String>,
++) {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    private val encoded = ConcurrentHashMap<String, ByteArray>()
++    private val mutexes = ConcurrentHashMap<String, Mutex>()
++    private val decoded = object : LinkedHashMap<String, Bitmap>(8, 0.75f, true) {
++        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?) = size > MAX_DECODED
++    }
++
++    private fun mutexFor(url: String): Mutex = mutexes.computeIfAbsent(url) { Mutex() }
++
++    private fun cached(url: String): Bitmap? = synchronized(decoded) { decoded[url] }
++
++    suspend fun downloadAll() {
++        coroutineScope {
++            urls.map { url -> async { bytes(url) } }.awaitAll()
++        }
++    }
++
++    /** The decoded sheet; its neighbours are decoded in the background for the next step. */
++    suspend fun get(url: String): Bitmap? {
++        val sheet = decode(url)
++        if (sheet != null) warmNeighbours(url)
++        return sheet
++    }
++
++    fun warm(url: String) {
++        scope.launch { decode(url) }
++        warmNeighbours(url)
++    }
++
++    private fun warmNeighbours(url: String) {
++        val index = urls.indexOf(url)
++        if (index < 0) return
++        for (neighbour in listOf(index + 1, index - 1)) {
++            val next = urls.getOrNull(neighbour) ?: continue
++            if (cached(next) == null) scope.launch { decode(next) }
++        }
++    }
++
++    private suspend fun decode(url: String): Bitmap? {
++        cached(url)?.let { return it }
++        return mutexFor(url).withLock {
++            cached(url)?.let { return@withLock it }
++            val data = bytes(url) ?: return@withLock null
++            val bitmap = withContext(Dispatchers.Default) {
++                runCatching { BitmapFactory.decodeByteArray(data, 0, data.size) }.getOrNull()
++            } ?: return@withLock null
++            synchronized(decoded) { decoded[url] = bitmap }
++            bitmap
++        }
++    }
++
++    private suspend fun bytes(url: String): ByteArray? {
++        encoded[url]?.let { return it }
++        return downloadMutexFor(url).withLock {
++            encoded[url]?.let { return@withLock it }
++            download(url)?.also { encoded[url] = it }
++        }
++    }
++
++    private val downloadMutexes = ConcurrentHashMap<String, Mutex>()
++
++    private fun downloadMutexFor(url: String): Mutex = downloadMutexes.computeIfAbsent(url) { Mutex() }
++
++    private suspend fun download(url: String): ByteArray? = withContext(Dispatchers.IO) {
++        runCatching {
++            val request = Request.Builder().url(url).get().build()
++            http.newCall(request).execute().use { response ->
++                if (!response.isSuccessful) return@use null
++                response.body?.bytes()
++            }
++        }.getOrNull()
++    }
++
++    private companion object {
++        /** The sheet in use, the ones either side, and the one just left. */
++        const val MAX_DECODED = 4
++    }
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/CloudSeekPreviewSettings.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/CloudSeekPreviewSettings.kt
+new file mode 100644
+index 000000000..3d9c981fd
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/CloudSeekPreviewSettings.kt
+@@ -0,0 +1,42 @@
++package com.nuvio.tv.ui.screens.player.seekpreview
++
++import android.content.Context
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++
++/** "Shared thumbnail cache" toggle (default on). Same prefs file as the Seekr key. */
++internal object CloudSeekPreviewSettings {
++    private const val PREFS = "nuvio_seekr_settings"
++    private const val KEY = "cloud_previews_enabled"
++
++    private val _enabled = MutableStateFlow(true)
++
++    @Volatile
++    private var loaded = false
++
++    val enabledNow: Boolean get() = _enabled.value
++
++    fun enabled(context: Context): StateFlow<Boolean> {
++        ensureLoaded(context)
++        return _enabled.asStateFlow()
++    }
++
++    fun setEnabled(context: Context, value: Boolean) {
++        _enabled.value = value
++        loaded = true
++        prefs(context).edit().putBoolean(KEY, value).apply()
++    }
++
++    private fun ensureLoaded(context: Context) {
++        if (loaded) return
++        synchronized(this) {
++            if (loaded) return
++            _enabled.value = prefs(context).getBoolean(KEY, true)
++            loaded = true
++        }
++    }
++
++    private fun prefs(context: Context) =
++        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/CloudSeekPreviewTrack.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/CloudSeekPreviewTrack.kt
+new file mode 100644
+index 000000000..c46f5fee6
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/CloudSeekPreviewTrack.kt
+@@ -0,0 +1,100 @@
++package com.nuvio.tv.ui.screens.player.seekpreview
++
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++import okhttp3.OkHttpClient
++import okhttp3.Request
++
++/**
++ * Seek thumbnails from the shared Nuvio thumbnail cache: sprite sheets another viewer of the
++ * same title and release uploaded. Sheets are fetched on demand and a few stay in memory.
++ */
++internal class CloudSeekPreviewTrack private constructor(
++    private val cues: List<Cue>,
++    private val http: OkHttpClient,
++) {
++    private class Cue(val startMs: Long, val sheet: String, val x: Int, val y: Int, val w: Int, val h: Int)
++
++    private val lock = Mutex()
++    private val sheets = object : LinkedHashMap<String, Bitmap>(8, 0.75f, true) {
++        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?) = size > MAX_SHEETS
++    }
++
++    suspend fun thumbnailAt(positionMs: Long): Bitmap? {
++        val cue = cues.lastOrNull { it.startMs <= positionMs } ?: cues.firstOrNull() ?: return null
++        val sheet = sheet(cue.sheet) ?: return null
++        val w = cue.w.coerceAtMost(sheet.width - cue.x)
++        val h = cue.h.coerceAtMost(sheet.height - cue.y)
++        if (w <= 0 || h <= 0) return null
++        return runCatching { Bitmap.createBitmap(sheet, cue.x, cue.y, w, h) }.getOrNull()
++    }
++
++    private suspend fun sheet(url: String): Bitmap? = lock.withLock {
++        sheets[url]?.let { return it }
++        withContext(Dispatchers.IO) {
++            runCatching {
++                http.newCall(Request.Builder().url(url).build()).execute().use { response ->
++                    if (!response.isSuccessful) return@use null
++                    val bytes = response.body?.bytes() ?: return@use null
++                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
++                }
++            }.getOrNull()
++        }?.also { sheets[url] = it }
++    }
++
++    companion object {
++        private const val BASE = "https://thumbs.kissmissi.duckdns.org/v1"
++        private const val MAX_SHEETS = 6
++        private val idPattern = Regex("[A-Za-z0-9._-]{1,64}")
++        private val http: OkHttpClient by lazy { OkHttpClient() }
++
++        suspend fun load(contentId: String?, season: Int?, episode: Int?, durationMs: Long): CloudSeekPreviewTrack? {
++            val id = contentId?.takeIf { idPattern.matches(it) } ?: return null
++            val seconds = durationMs / 1000L
++            if (seconds < 60) return null
++            val url = "$BASE/$id/${season ?: 0}/${episode ?: 0}/$seconds/index.vtt"
++            return withContext(Dispatchers.IO) {
++                runCatching {
++                    http.newCall(Request.Builder().url(url).build()).execute().use { response ->
++                        if (!response.isSuccessful) return@use null
++                        val cues = parse(response.body?.string().orEmpty())
++                        if (cues.isEmpty()) null else CloudSeekPreviewTrack(cues, http)
++                    }
++                }.getOrNull()
++            }
++        }
++
++        private fun parse(vtt: String): List<Cue> {
++            val out = ArrayList<Cue>()
++            val lines = vtt.lines()
++            for (i in lines.indices) {
++                val line = lines[i].trim()
++                if (!line.contains("-->")) continue
++                val times = line.split("-->")
++                if (times.size != 2) continue
++                val start = time(times[0].trim()) ?: continue
++                val payload = lines.drop(i + 1).firstOrNull { it.isNotBlank() }?.trim() ?: continue
++                val hash = payload.lastIndexOf('#')
++                if (hash < 0 || !payload.substring(hash + 1).startsWith("xywh=")) continue
++                val c = payload.substring(hash + 1).removePrefix("xywh=").split(",").map { it.trim().toIntOrNull() }
++                if (c.size < 4 || c.any { it == null }) continue
++                out += Cue(start, payload.substring(0, hash), c[0]!!, c[1]!!, c[2]!!, c[3]!!)
++            }
++            out.sortBy { it.startMs }
++            return out
++        }
++
++        private fun time(text: String): Long? {
++            val parts = text.split(":")
++            if (parts.size !in 2..3) return null
++            val seconds = parts.last().toDoubleOrNull() ?: return null
++            val minutes = parts[parts.size - 2].toLongOrNull() ?: return null
++            val hours = if (parts.size == 3) parts[0].toLongOrNull() ?: return null else 0L
++            return ((hours * 3600 + minutes * 60) * 1000 + seconds * 1000).toLong()
++        }
++    }
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrContentMapping.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrContentMapping.kt
+new file mode 100644
+index 000000000..280bd642b
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrContentMapping.kt
+@@ -0,0 +1,37 @@
++package com.nuvio.tv.ui.screens.player.seekpreview
++
++import tv.seekr.previews.core.SeekrContent
++
++/** Maps supported IMDb and TMDB IDs to Seekr content. */
++internal fun seekrContentFor(
++    contentId: String?,
++    contentType: String?,
++    season: Int?,
++    episode: Int?
++): SeekrContent? {
++    val baseId = contentId
++        ?.removePrefix("tmdb:")
++        ?.removePrefix("movie:")
++        ?.removePrefix("series:")
++        ?.substringBefore(':')
++        ?.substringBefore('/')
++        ?.trim()
++        ?.takeIf { it.isNotEmpty() }
++        ?: return null
++
++    val imdbId = baseId.takeIf { it.startsWith("tt") }
++    val tmdbId = baseId.toIntOrNull()
++    if (imdbId == null && tmdbId == null) return null
++
++    val isSeries = contentType?.lowercase() in setOf("series", "tv", "show")
++    return if (isSeries && season != null && episode != null) {
++        SeekrContent.Episode(
++            showTmdbId = tmdbId,
++            showImdbId = imdbId,
++            season = season,
++            episode = episode
++        )
++    } else {
++        SeekrContent.Movie(tmdbId = tmdbId, imdbId = imdbId)
++    }
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrFrames.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrFrames.kt
+new file mode 100644
+index 000000000..94a8d41aa
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrFrames.kt
+@@ -0,0 +1,60 @@
++package com.nuvio.tv.ui.screens.player.seekpreview
++
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.graphics.ImageBitmap
++import androidx.compose.ui.graphics.asImageBitmap
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.runtime.collectAsState
++import com.nuvio.tv.ui.screens.player.PlayerViewModel
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.map
++
++private class SeekrSources(val seekr: BoundedSeekrTrack?, val cloud: CloudSeekPreviewTrack?)
++
++/**
++ * Seekr / shared-cache thumbnail for [positionMs] while scrubbing (null otherwise, or when no
++ * source has the title). Seekr needs the user's own key (Settings > Integrations > API keys);
++ * the shared cache needs none. Both are looked up by the title's IDs, so they cost nothing on
++ * streams the on-device thumbnails cannot read.
++ */
++@Composable
++fun rememberSeekrFrame(viewModel: PlayerViewModel, positionMs: Long?, durationMs: Long, isLive: Boolean): ImageBitmap? {
++    val context = LocalContext.current.applicationContext
++    val cloudOn by remember { CloudSeekPreviewSettings.enabled(context) }.collectAsState()
++    val userKey by remember { SeekrKeyPreferences.ensureLoaded(context); SeekrKeyPreferences.userKey }.collectAsState()
++    val controller = viewModel.controller
++    val contentId = controller.contentId
++    val season = controller.currentSeason
++    val episode = controller.currentEpisode
++    var sources by remember { mutableStateOf<SeekrSources?>(null) }
++
++    LaunchedEffect(contentId, season, episode, durationMs, isLive, cloudOn, userKey) {
++        sources = null
++        if (isLive || durationMs <= 0L || contentId.isNullOrBlank()) return@LaunchedEffect
++        val seekr = userKey.takeIf { it.isNotBlank() }?.let { key ->
++            seekrContentFor(contentId, controller.contentType, season, episode)?.let { content ->
++                runCatching { BoundedSeekr.loadTrack(key, content, durationMs) }.getOrNull()
++                    ?.also { it.prefetchSheets() }
++            }
++        }
++        val cloud = if (cloudOn) CloudSeekPreviewTrack.load(contentId, season, episode, durationMs) else null
++        sources = SeekrSources(seekr, cloud)
++    }
++
++    var frame by remember { mutableStateOf<ImageBitmap?>(null) }
++    LaunchedEffect(positionMs, sources) {
++        val position = positionMs
++        val s = sources
++        if (position == null || s == null) { frame = null; return@LaunchedEffect }
++        delay(40)
++        val bitmap = s.seekr?.thumbnailAt(position) ?: s.cloud?.thumbnailAt(position)
++        frame = bitmap?.asImageBitmap()
++    }
++    return frame
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrKeyPreferences.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrKeyPreferences.kt
+new file mode 100644
+index 000000000..9dcaac47e
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/seekpreview/SeekrKeyPreferences.kt
+@@ -0,0 +1,72 @@
++package com.nuvio.tv.ui.screens.player.seekpreview
++
++import android.content.Context
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.withContext
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import java.util.concurrent.TimeUnit
++
++/**
++ * The user's own Seekr API key. The built-in key is shared by everyone and Seekr's free tier
++ * caps it at 40 distinct titles a day, so people can paste their own; empty means built-in.
++ */
++internal object SeekrKeyPreferences {
++    private const val PREFS = "nuvio_seekr_settings"
++    private const val KEY_USER_API_KEY = "user_api_key"
++
++    private val _userKey = MutableStateFlow("")
++    val userKey: StateFlow<String> = _userKey.asStateFlow()
++
++    @Volatile
++    private var loaded = false
++
++    fun ensureLoaded(context: Context) {
++        if (loaded) return
++        synchronized(this) {
++            if (loaded) return
++            _userKey.value = prefs(context).getString(KEY_USER_API_KEY, null).orEmpty()
++            loaded = true
++        }
++    }
++
++    fun setUserKey(context: Context, key: String) {
++        val trimmed = key.trim()
++        _userKey.value = trimmed
++        loaded = true
++        prefs(context).edit().putString(KEY_USER_API_KEY, trimmed).apply()
++    }
++
++    /** The user's key; this fork has no built-in key. */
++    fun effectiveKey(context: Context): String {
++        ensureLoaded(context)
++        return _userKey.value
++    }
++
++    /** True when Seekr accepts [key]; false when it rejects it or can't be reached. */
++    suspend fun validate(key: String): Boolean = withContext(Dispatchers.IO) {
++        runCatching {
++            val request = Request.Builder()
++                .url("https://api.seekr.tv/v1/keys/validate")
++                .header("X-API-Key", key)
++                .build()
++            httpClient.newCall(request).execute().use { response ->
++                response.isSuccessful &&
++                    response.body?.string().orEmpty().replace(" ", "").contains("\"valid\":true")
++            }
++        }.getOrDefault(false)
++    }
++
++    private val httpClient by lazy {
++        OkHttpClient.Builder()
++            .connectTimeout(10, TimeUnit.SECONDS)
++            .readTimeout(10, TimeUnit.SECONDS)
++            .build()
++    }
++
++    private fun prefs(context: Context) =
++        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/KeysSettingsContent.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/KeysSettingsContent.kt
+index a93ffb1b4..86f9d6e55 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/KeysSettingsContent.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/KeysSettingsContent.kt
+@@ -32,6 +32,7 @@ internal fun KeysSettingsContent(initialFocusRequester: FocusRequester? = null)
+                 Box(modifier = if (initialFocusRequester != null) Modifier.focusRequester(initialFocusRequester) else Modifier) {
+                     omdbKeySettingsRow()
+                 }
++                seekrKeySettingsRow()
+                 PublicMetaDbSettingsRow()
+                 generatedSubtitleKeyRows()
+             }
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSeekThumbnailSettings.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSeekThumbnailSettings.kt
+index de7e34b2c..c6f0e7912 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSeekThumbnailSettings.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSeekThumbnailSettings.kt
+@@ -46,6 +46,7 @@ internal fun PlaybackSeekThumbnailSection() {
+         onToggle = { update { it.copy(enabled = !it.enabled) } }
+     )
+     SettingsNote(context.getString(R.string.iptv_thumbs_works_on))
++    sharedThumbnailCacheRow()
+     if (lowMemoryBox) {
+         SettingsNote(
+             context.getString(R.string.iptv_thumbs_low_memory_note),
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/SeekrKeySettingsItems.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/SeekrKeySettingsItems.kt
+new file mode 100644
+index 000000000..e0ab7e016
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/SeekrKeySettingsItems.kt
+@@ -0,0 +1,69 @@
++package com.nuvio.tv.ui.screens.settings
++
++import android.widget.Toast
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.platform.LocalContext
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import com.nuvio.tv.ui.screens.player.seekpreview.CloudSeekPreviewSettings
++import com.nuvio.tv.ui.screens.player.seekpreview.SeekrKeyPreferences
++import kotlinx.coroutines.launch
++
++/** Integrations > API keys: the user's own Seekr key for seek-bar thumbnails. */
++@Composable
++internal fun seekrKeySettingsRow(enabled: Boolean = true) {
++    val context = LocalContext.current
++    val scope = rememberCoroutineScope()
++    SeekrKeyPreferences.ensureLoaded(context)
++    val key by SeekrKeyPreferences.userKey.collectAsStateWithLifecycle()
++    var showDialog by remember { mutableStateOf(false) }
++
++    SettingsActionRow(
++        title = "Seekr API key",
++        subtitle = "Optional. Fills seek-bar thumbnails from seekr.tv, also for parts you have not watched. Without it thumbnails are made on this TV.",
++        value = if (key.isBlank()) "Not set" else "Set",
++        onClick = { showDialog = true },
++        enabled = enabled,
++    )
++    if (showDialog) {
++        ForkApiKeyDialog(
++            title = "Seekr API key",
++            description = "Get a free key at seekr.tv and enter it here.",
++            placeholder = "Not set",
++            currentValue = key,
++            onSave = { value ->
++                val trimmed = value.trim()
++                if (trimmed.isEmpty()) {
++                    SeekrKeyPreferences.setUserKey(context, "")
++                } else {
++                    scope.launch {
++                        if (SeekrKeyPreferences.validate(trimmed)) {
++                            SeekrKeyPreferences.setUserKey(context, trimmed)
++                        } else {
++                            Toast.makeText(context, "Seekr didn't accept this key.", Toast.LENGTH_LONG).show()
++                        }
++                    }
++                }
++            },
++            onDismiss = { showDialog = false },
++        )
++    }
++}
++
++/** Playback > Seek thumbnails: the shared thumbnail cache toggle. */
++@Composable
++internal fun sharedThumbnailCacheRow(enabled: Boolean = true) {
++    val context = LocalContext.current
++    val checked by CloudSeekPreviewSettings.enabled(context).collectAsStateWithLifecycle()
++    SettingsToggleRow(
++        title = "Shared thumbnail cache",
++        subtitle = "Uses seek thumbnails other viewers of the same title already shared. Shows instantly, also on links this TV cannot read.",
++        checked = checked,
++        onToggle = { CloudSeekPreviewSettings.setEnabled(context, !checked) },
++        enabled = enabled,
++    )
++}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsScreen.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsScreen.kt
+index 576a8da85..08cd07470 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsScreen.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/SettingsScreen.kt
+@@ -1492,7 +1492,7 @@ private fun IntegrationSettingsContent(
+                             item(key = "integration_hub_keys") {
+                                 SettingsActionRow(
+                                     title = "API keys",
+-                                    subtitle = "OMDb, PublicMetaDB, Groq and DeepL keys",
++                                    subtitle = "OMDb, Seekr, PublicMetaDB, Groq and DeepL keys",
+                                     leadingIcon = Icons.Default.CloudDownload,
+                                     onClick = { onSelectSection(IntegrationSettingsSection.Keys) },
+                                     modifier = if (hubEntryTargetSection == IntegrationSettingsSection.Keys) {
+diff --git a/app/src/main/res/values/autosync_shift_strings.xml b/app/src/main/res/values/autosync_shift_strings.xml
+new file mode 100644
+index 000000000..0c34e6602
+--- /dev/null
++++ b/app/src/main/res/values/autosync_shift_strings.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="autosync_toast_shift_suffix" translatable="false">%1$s • Shifted by %2$s</string>
++</resources>
