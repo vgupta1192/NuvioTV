@@ -19,6 +19,18 @@ index 000000000..66175e8df
 +dependencies {
 +    implementation "tv.seekr:seekr-compose:0.2.0"
 +}
+diff --git a/app/src/main/java/com/nuvio/tv/NuvioApplication.kt b/app/src/main/java/com/nuvio/tv/NuvioApplication.kt
+index 2c998b130..e4469f945 100644
+--- a/app/src/main/java/com/nuvio/tv/NuvioApplication.kt
++++ b/app/src/main/java/com/nuvio/tv/NuvioApplication.kt
+@@ -107,6 +107,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
+         MemoryBudget.init(this)
+         com.nuvio.tv.core.usenet.UsenetMemoryProfile.init(this)
+         super.onCreate()
++        registerActivityLifecycleCallbacks(com.nuvio.tv.core.usenet.UsenetAppLifecycle())
+         com.nuvio.tv.core.launcher.StartupTiming.mark(this, "dependency graph ready (super.onCreate)") // Launcher: start-up timing
+         // Nuvio-KE port: hydrate the AFR fps cache from disk (background load) so cold
+         // rewatches take the preflight hit path — the switch happens before prepare and the
 diff --git a/app/src/main/java/com/nuvio/tv/data/local/DeviceLocalPlayerPreferences.kt b/app/src/main/java/com/nuvio/tv/data/local/DeviceLocalPlayerPreferences.kt
 index 09f6794d9..9f0724751 100644
 --- a/app/src/main/java/com/nuvio/tv/data/local/DeviceLocalPlayerPreferences.kt
@@ -365,6 +377,18 @@ index 7ebeecd1b..9433ff679 100644
                  }
              }
          }
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
+index cb47d9967..83ff89235 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
+@@ -232,6 +232,7 @@ class PlayerRuntimeController(
+ 
+     init {
+         PlayerMediaSourceFactory.vodCachePlayheadBytesProvider = vodCachePlayheadBytesProvider
++        configureBdavAutoSync()
+     }
+ 
+     // Closed on exit (stopAndRelease) or when the ViewModel is cleared, whichever comes first.
 diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerAutomaticSubtitleSync.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerAutomaticSubtitleSync.kt
 index 0bced870b..a847f01f5 100644
 --- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerAutomaticSubtitleSync.kt
@@ -473,6 +497,19 @@ index 0bced870b..a847f01f5 100644
 +    val shift = java.lang.String.format(java.util.Locale.US, "%+.1f s", shiftMs / 1000.0)
 +    return getString(R.string.autosync_toast_shift_suffix, base, shift)
 +}
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
+index d0968aeb4..87b7203bd 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerInitialization.kt
+@@ -1243,6 +1243,8 @@ internal fun PlayerRuntimeController.initializePlayer(
+                 // Exception: tunneled playback bypasses the normal video rendering pipeline
+                 // so onRenderedFirstFrame() never fires — TunneledFirstReady starts on READY.
+                 playWhenReady = false
++                com.nuvio.tv.core.usenet.UsenetStartupDiagnostics.attach(this, context)
++                com.nuvio.tv.core.usenet.UsenetStartupDiagnostics.mark(currentStreamUrl, "prepare")
+                 prepare()
+                 YouTubeDiag.attach(this)
+                 QualityToast.attach(this, context)
 diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStyledSubtitles.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStyledSubtitles.kt
 index 9b03ee5aa..7fdcbb4ed 100644
 --- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStyledSubtitles.kt
@@ -1170,6 +1207,19 @@ index de7e34b2c..c6f0e7912 100644
      if (lowMemoryBox) {
          SettingsNote(
              context.getString(R.string.iptv_thumbs_low_memory_note),
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSubtitleSettings.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSubtitleSettings.kt
+index a3e56556c..1df4133d7 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSubtitleSettings.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/PlaybackSubtitleSettings.kt
+@@ -161,6 +161,8 @@ internal fun PlaybackSubtitlesSection(
+     // Groq and DeepL keys stay under Integration → Keys.
+     SettingsSectionLabel(text = stringResource(R.string.generated_subs_section_label))
+     generatedSubtitleSettingsRows(enabled = enabled)
++    subtitleFontSettingsRow(enabled = enabled)
++    com.nuvio.tv.ui.screens.player.DxSecondSubtitleSettingsRows()
+ }
+ 
+ @Composable
 diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/SeekrKeySettingsItems.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/SeekrKeySettingsItems.kt
 new file mode 100644
 index 000000000..e0ab7e016
@@ -1258,6 +1308,54 @@ index 576a8da85..08cd07470 100644
                                      leadingIcon = Icons.Default.CloudDownload,
                                      onClick = { onSelectSection(IntegrationSettingsSection.Keys) },
                                      modifier = if (hubEntryTargetSection == IntegrationSettingsSection.Keys) {
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt b/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt
+index 295246d4e..6acee3bf1 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt
+@@ -112,6 +112,7 @@ class StreamScreenViewModel @Inject constructor(
+     private val torrentService: TorrentService,
+     private val serverStreams: ServerStreams,
+     private val serverPlayback: ServerPlayback,
++    private val usenetSourceSettings: com.nuvio.tv.core.usenet.UsenetSourceSettings,
+     party: com.nuvio.tv.core.party.PartyRepository,
+     profileManager: com.nuvio.tv.core.profile.ProfileManager,
+     savedStateHandle: SavedStateHandle
+@@ -339,6 +340,11 @@ class StreamScreenViewModel @Inject constructor(
+     }
+ 
+     init {
++        viewModelScope.launch {
++            // A release tried while this list is shown is labelled: moved to the end when it failed for good.
++            val unplayable = com.nuvio.tv.core.usenet.UnplayableReleases.get(context)
++            unplayable.revision.drop(1).collect { arrangeUsenetOutcomes(unplayable) }
++        }
+         viewModelScope.launch {
+             _uiState
+                 .map { state -> state.directAutoPlayMessage to state.directAutoPlayProgress }
+@@ -1580,6 +1586,23 @@ class StreamScreenViewModel @Inject constructor(
+         return parseRuntimeMinutes(meta.runtime)
+     }
+ 
++    private fun arrangeUsenetOutcomes(unplayable: com.nuvio.tv.core.usenet.UnplayableReleases) {
++        val availableFirst = usenetSourceSettings.read().availableFirst
++        updateUiStateIfChanged { state ->
++            val groups = com.nuvio.tv.core.usenet.BuiltInUsenetService.arrangeOutcomes(state.addonStreams, unplayable::contains,
++                unplayable::played, availableFirst, unplayable::sibling)
++            if (groups == state.addonStreams) return@updateUiStateIfChanged state
++            val allStreams = groups.flatMap { it.streams }
++            val fullFilteredRaw = state.selectedAddonFilter?.let { filter -> allStreams.filter { it.addonName == filter } } ?: allStreams
++            val fullFiltered = groupStreamsByProvider(fullFilteredRaw)
++            streamFilterFullList = fullFiltered
++            val pageEnd = state.filteredStreams.size.coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
++                .coerceAtMost(fullFiltered.size)
++            state.copy(addonStreams = groups, allStreams = allStreams,
++                filteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered else fullFiltered.subList(0, pageEnd))
++        }
++    }
++
+     private fun filterByAddon(addonName: String?) {
+         streamFilterExpandJob?.cancel()
+         updateUiStateIfChanged { state ->
 diff --git a/app/src/main/res/values/autosync_shift_strings.xml b/app/src/main/res/values/autosync_shift_strings.xml
 new file mode 100644
 index 000000000..0c34e6602
