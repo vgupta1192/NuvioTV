@@ -19,6 +19,79 @@ index 000000000..66175e8df
 +dependencies {
 +    implementation "tv.seekr:seekr-compose:0.2.0"
 +}
+diff --git a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewDevicePolicy.kt b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewDevicePolicy.kt
+index 832836687..803109591 100644
+--- a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewDevicePolicy.kt
++++ b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewDevicePolicy.kt
+@@ -9,18 +9,14 @@ import com.nuvio.tv.ui.screens.settings.MemoryBudget
+ 
+ /** Reserve one decoder for system/UI work. A failed capability query assumes two instances. */
+ internal object MultiviewDevicePolicy {
+-    fun limit(avc: Int?, hevc: Int?, heapMb: Long, lowRam: Boolean, physicalRamMb: Long = 0): Int {
+-        val decoders = minOf(avc?.takeIf { it > 0 } ?: 2, hevc?.takeIf { it > 0 } ?: 2)
+-        val memory = when {
+-            lowRam || heapMb < 384 || physicalRamMb in 1..2304 -> 2
+-            // The 3 GB Onn has a 384 MB app heap. Keep the shared buffer budget
+-            // heap-based, but do not classify this mid-range TV as a 2 GB stick.
+-            heapMb < 512 && physicalRamMb !in 2305..Long.MAX_VALUE -> 2
+-            heapMb < 1024 || physicalRamMb in 2305..3584 -> 3
+-            else -> 4
+-        }
+-        return minOf(4, (decoders - 1).coerceAtLeast(0), memory)
+-    }
++    /**
++     * Panes this device may run. Only memory limits it: a TV's reported decoder count is often 1-2
++     * even when more streams play (extra panes fall back to software decoding, and a pane that
++     * truly can't decode says so). Counting decoders hid every layout above one pane.
++     */
++    @Suppress("UNUSED_PARAMETER")
++    fun limit(avc: Int?, hevc: Int?, heapMb: Long, lowRam: Boolean, physicalRamMb: Long = 0): Int =
++        if (lowRam || heapMb < 192 || physicalRamMb in 1..2304) 2 else 4
+ 
+     @OptIn(UnstableApi::class)
+     fun read(context: Context): Int {
+diff --git a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewPlaybackSession.kt b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewPlaybackSession.kt
+index 360fa0809..5cc8163a6 100644
+--- a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewPlaybackSession.kt
++++ b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewPlaybackSession.kt
+@@ -485,7 +485,13 @@ private class AndroidMultiviewPanePlayer(
+             resolveJob = scope.launch {
+                 try {
+                     val bridge = EntryPointAccessors.fromApplication(appContext, StalkerPlayerEntryPoint::class.java).addonChannelBridge()
+-                    val resolution = bridge.resolveOnPlay(channel)
++                    // The addon can be slow or busy on the first ask: one more try before giving up.
++                    var resolution = bridge.resolveOnPlay(channel)
++                    if (resolution == null || resolution.channel.url.isBlank()) {
++                        delay(2_000L)
++                        if (released || expected != generation) return@launch
++                        resolution = bridge.resolveOnPlay(channel)
++                    }
+                     if (released || expected != generation) return@launch
+                     resolving = false
+                     val resolved = resolution?.channel
+@@ -504,6 +510,7 @@ private class AndroidMultiviewPanePlayer(
+                 } catch (failure: Exception) {
+                     if (released || expected != generation) return@launch
+                     resolving = false
++                    LiveTvLoadReport.add("Multiview: ${channel.name} couldn't start from its addon (${failure.javaClass.simpleName}: ${failure.message.orEmpty().take(120)})")
+                     fail("Couldn't load \"${channel.name}\" from its addon. Retry, or choose another channel.")
+                 }
+             }
+diff --git a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewSessionCore.kt b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewSessionCore.kt
+index 8b68a50c7..147d59fc8 100644
+--- a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewSessionCore.kt
++++ b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewSessionCore.kt
+@@ -278,7 +278,9 @@ internal class MultiviewSessionCore(
+             setupErrors[paneId] = null
+         } catch (failure: Exception) {
+             releasePane(paneId)
+-            setupErrors[paneId] = "This TV couldn't start this stream. Try another channel."
++            val ours = failure is IllegalArgumentException || failure is IllegalStateException
++            setupErrors[paneId] = "This TV couldn't start this stream. Try another channel." +
++                (if (ours) failure.message?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty() else "")
+             runCatching { onSetupFailed(paneId, channel, failure) }
+         }
+     }
 diff --git a/app/src/main/java/com/nuvio/tv/ui/navigation/NuvioNavHost.kt b/app/src/main/java/com/nuvio/tv/ui/navigation/NuvioNavHost.kt
 index d57774d98..2c1a84bb6 100644
 --- a/app/src/main/java/com/nuvio/tv/ui/navigation/NuvioNavHost.kt
