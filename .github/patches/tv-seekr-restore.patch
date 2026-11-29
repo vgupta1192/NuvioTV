@@ -19,6 +19,30 @@ index 000000000..66175e8df
 +dependencies {
 +    implementation "tv.seekr:seekr-compose:0.2.0"
 +}
+diff --git a/app/src/main/java/com/nuvio/tv/MainActivity.kt b/app/src/main/java/com/nuvio/tv/MainActivity.kt
+index 5cd8e92de..7a2fc63f7 100644
+--- a/app/src/main/java/com/nuvio/tv/MainActivity.kt
++++ b/app/src/main/java/com/nuvio/tv/MainActivity.kt
+@@ -1226,6 +1226,19 @@ open class MainActivity : ComponentActivity() {
+                     var pendingHomeScrollReset by remember { mutableStateOf(false) }
+                     LaunchedEffect(homeRequestNonce, layoutChosen) {
+                         if (homeRequestNonce == 0 || layoutChosen != true) return@LaunchedEffect
++                        val landingRoute = com.nuvio.tv.ui.screens.settings.ForkStartPage.get(this@MainActivity)
++                            ?: com.nuvio.tv.livetv.startup.StartPage.cachedRoute(this@MainActivity)
++                        if (landingRoute != null && landingRoute != Screen.Home.route) {
++                            if (navController.currentDestination?.route == landingRoute) return@LaunchedEffect
++                            if (!navController.popBackStack(landingRoute, inclusive = false)) {
++                                navController.navigate(landingRoute) {
++                                    popUpTo(navController.graph.startDestinationId) { saveState = true }
++                                    launchSingleTop = true
++                                    restoreState = true
++                                }
++                            }
++                            return@LaunchedEffect
++                        }
+                         if (navController.currentDestination?.route == Screen.Home.route) {
+                             requestHomeScrollToTop(navController)
+                             return@LaunchedEffect
 diff --git a/app/src/main/java/com/nuvio/tv/NuvioApplication.kt b/app/src/main/java/com/nuvio/tv/NuvioApplication.kt
 index 2c998b130..e4469f945 100644
 --- a/app/src/main/java/com/nuvio/tv/NuvioApplication.kt
@@ -438,7 +462,7 @@ index d57774d98..2c1a84bb6 100644
          }
      }
 diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/apps/AppsScreen.kt b/app/src/main/java/com/nuvio/tv/ui/screens/apps/AppsScreen.kt
-index 7ebeecd1b..ae64583ee 100644
+index 7ebeecd1b..1c988a14b 100644
 --- a/app/src/main/java/com/nuvio/tv/ui/screens/apps/AppsScreen.kt
 +++ b/app/src/main/java/com/nuvio/tv/ui/screens/apps/AppsScreen.kt
 @@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Box
@@ -469,7 +493,7 @@ index 7ebeecd1b..ae64583ee 100644
      val context = LocalContext.current
      LaunchedEffect(apps.isNotEmpty()) {
          if (apps.isNotEmpty()) runCatching { first.requestFocus() }
-@@ -107,7 +112,7 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
+@@ -107,12 +112,13 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
                      )
                  )
              )
@@ -478,7 +502,15 @@ index 7ebeecd1b..ae64583ee 100644
      ) {
          Text(
              text = stringResource(R.string.apps_title),
-@@ -132,12 +137,34 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
+-            style = MaterialTheme.typography.headlineMedium,
+-            color = NuvioTheme.colors.TextPrimary
++            style = MaterialTheme.typography.headlineLarge,
++            color = NuvioTheme.colors.TextPrimary,
++            modifier = Modifier.padding(start = 4.dp)
+         )
+         if (hiddenCount > 0) {
+             Text(
+@@ -132,12 +138,34 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
                  )
              }
          } else {
@@ -518,7 +550,7 @@ index 7ebeecd1b..ae64583ee 100644
                  state = gridState,
                  modifier = Modifier
                      .fillMaxSize()
-@@ -155,19 +182,39 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
+@@ -155,19 +183,39 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
                      }
              ) {
                  items(apps, key = { it.packageName }) { app ->
@@ -527,9 +559,9 @@ index 7ebeecd1b..ae64583ee 100644
                      InstalledAppCard(
                          app = app,
 +                        showLabel = false,
-+                        cornerRadius = 18.dp,
++                        cornerRadius = 16.dp,
 +                        focusedBorderWidth = 3.dp,
-+                        focusedScale = 1.06f,
++                        focusedScale = 1.08f,
 +                        focusRingColor = androidx.compose.ui.graphics.Color.White,
                          loadImage = viewModel::image,
                          onClick = { viewModel.launch(app) },
@@ -537,7 +569,7 @@ index 7ebeecd1b..ae64583ee 100644
                          moving = move.carrying == app.packageName,
                          modifier = Modifier.focusRequester(requesterFor(app.packageName))
 +                            .androidx_onFocus(app.packageName) { focusedPkg = it }
-+                            .androidx_glow(focusedPkg == app.packageName)
++                            .androidx_glow(focusedPkg == app.packageName, move.carrying == app.packageName)
                              // Hidden from the Home row: still here so it can be shown again.
                              .alpha(if (app.hidden) 0.45f else 1f),
                          width = tileWidth
@@ -558,7 +590,7 @@ index 7ebeecd1b..ae64583ee 100644
          }
      }
      actionsFor?.let { app ->
-@@ -189,3 +236,14 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
+@@ -189,3 +237,14 @@ fun AppsScreen(viewModel: InstalledAppsViewModel = hiltViewModel()) {
          )
      }
  }
@@ -566,12 +598,12 @@ index 7ebeecd1b..ae64583ee 100644
 +private fun Modifier.androidx_onFocus(pkg: String, set: (String?) -> Unit): Modifier =
 +    this.onFocusChanged { if (it.isFocused || it.hasFocus) set(pkg) else set(null) }
 +
-+private fun Modifier.androidx_glow(on: Boolean): Modifier =
-+    if (!on) this else this.shadow(
-+        elevation = 22.dp,
-+        shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
-+        ambientColor = androidx.compose.ui.graphics.Color(0xFF4285F4),
-+        spotColor = androidx.compose.ui.graphics.Color(0xFF4285F4)
++private fun Modifier.androidx_glow(focused: Boolean, carried: Boolean): Modifier =
++    if (carried) this else this.shadow(
++        elevation = if (focused) 28.dp else 8.dp,
++        shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
++        ambientColor = androidx.compose.ui.graphics.Color.Black,
++        spotColor = androidx.compose.ui.graphics.Color.Black
 +    )
 diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
 index cb47d9967..83ff89235 100644
