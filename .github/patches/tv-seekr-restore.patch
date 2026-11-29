@@ -53,6 +53,21 @@ index ac8a14b21..06e58ddb6 100644
          }
  
          /**
+diff --git a/app/src/main/java/com/nuvio/tv/core/usenet/NewsArticles.kt b/app/src/main/java/com/nuvio/tv/core/usenet/NewsArticles.kt
+index b5c2b2298..ab97baf3c 100644
+--- a/app/src/main/java/com/nuvio/tv/core/usenet/NewsArticles.kt
++++ b/app/src/main/java/com/nuvio/tv/core/usenet/NewsArticles.kt
+@@ -135,7 +135,9 @@ private class NewsServer(val host: String, val port: Int, val tls: Boolean, val
+             require(tls || uri.scheme.equals("nntp", true))
+             val host = requireNotNull(uri.host)
+             val port = if (uri.port == -1) (if (tls) 563 else 119) else uri.port
+-            require(port in 1..65535 && uri.query == null && uri.fragment == null)
++            // The fork's serverUrl() appends ?priority=N; only that query is allowed.
++            require(port in 1..65535 && uri.fragment == null &&
++                (uri.query == null || uri.query.matches(Regex("priority=-?\\d{1,9}"))))
+             fun decode(part: String) = URLDecoder.decode(part.replace("+", "%2B"), "UTF-8").also {
+                 require(it.length <= 512 && it.none { c -> c.isISOControl() })
+             }
 diff --git a/app/src/main/java/com/nuvio/tv/data/local/DeviceLocalPlayerPreferences.kt b/app/src/main/java/com/nuvio/tv/data/local/DeviceLocalPlayerPreferences.kt
 index 09f6794d9..9f0724751 100644
 --- a/app/src/main/java/com/nuvio/tv/data/local/DeviceLocalPlayerPreferences.kt
@@ -324,6 +339,22 @@ index 360fa0809..5cc8163a6 100644
                      fail("Couldn't load \"${channel.name}\" from its addon. Retry, or choose another channel.")
                  }
              }
+diff --git a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewScreen.kt b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewScreen.kt
+index 011986e35..716aaffe3 100644
+--- a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewScreen.kt
++++ b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewScreen.kt
+@@ -322,7 +322,10 @@ fun MultiviewScreen(
+             leaveChangedProfile()
+         }
+     }
+-    LaunchedEffect(validChannels) {
++    val policyReady by viewModel.policyReady.collectAsStateWithLifecycle()
++    LaunchedEffect(validChannels, policyReady) {
++        // Panes assigned before the provider limits are read would be refused as "still loading".
++        if (!policyReady) return@LaunchedEffect
+         // Includes parental and visibility filtering; refreshes changed source details by key.
+         session.validateAllowedChannels(validChannels)
+         if (restoreChannels != null && restoreChannels.isNotEmpty() && validChannels.isNotEmpty()) {
 diff --git a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewSessionCore.kt b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewSessionCore.kt
 index 8b68a50c7..147d59fc8 100644
 --- a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewSessionCore.kt
@@ -339,6 +370,22 @@ index 8b68a50c7..147d59fc8 100644
              runCatching { onSetupFailed(paneId, channel, failure) }
          }
      }
+diff --git a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewViewModel.kt b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewViewModel.kt
+index da3f7fbbb..dd7f53ec4 100644
+--- a/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewViewModel.kt
++++ b/app/src/main/java/com/nuvio/tv/livetv/multiview/MultiviewViewModel.kt
+@@ -64,6 +64,11 @@ class MultiviewViewModel @Inject constructor(
+         preferences.playlistAccounts.map { it.toMap() }
+             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+ 
++    /** False until the saved playlists and account counters are read; panes seeded earlier are refused. */
++    val policyReady: StateFlow<Boolean> =
++        kotlinx.coroutines.flow.combine(playlists, accounts) { p, a -> p != null && a != null }
++            .stateIn(viewModelScope, SharingStarted.Eagerly, false)
++
+     /** Refuses a pane up front when the provider's saved connection maximum is already used. */
+     fun startFailure(channel: LiveChannel, active: List<LiveChannel>): String? {
+         val sources = playlists.value ?: return "Playlist information is still loading. Retry shortly."
 diff --git a/app/src/main/java/com/nuvio/tv/ui/components/InstalledAppCard.kt b/app/src/main/java/com/nuvio/tv/ui/components/InstalledAppCard.kt
 index 6852858b3..8c5e3be0d 100644
 --- a/app/src/main/java/com/nuvio/tv/ui/components/InstalledAppCard.kt
