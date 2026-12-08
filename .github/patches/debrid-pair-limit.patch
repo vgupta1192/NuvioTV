@@ -1,0 +1,149 @@
+diff --git a/app/src/main/java/com/nuvio/tv/core/debrid/DirectDebridStreamFilter.kt b/app/src/main/java/com/nuvio/tv/core/debrid/DirectDebridStreamFilter.kt
+index c84835f..4d8bf23 100644
+--- a/app/src/main/java/com/nuvio/tv/core/debrid/DirectDebridStreamFilter.kt
++++ b/app/src/main/java/com/nuvio/tv/core/debrid/DirectDebridStreamFilter.kt
+@@ -174,6 +174,7 @@ object DirectDebridStreamFilter {
+     ): List<Pair<Stream, StreamFacts>> {
+         val resolutionCounts = mutableMapOf<DebridStreamResolution, Int>()
+         val qualityCounts = mutableMapOf<DebridStreamQuality, Int>()
++        val pairCounts = mutableMapOf<Pair<DebridStreamResolution, DebridStreamQuality>, Int>()
+         val result = mutableListOf<Pair<Stream, StreamFacts>>()
+         for (stream in streams) {
+             if (preferences.maxResults > 0 && result.size >= preferences.maxResults) break
+@@ -185,8 +186,14 @@ object DirectDebridStreamFilter {
+                 val count = qualityCounts[stream.second.quality] ?: 0
+                 if (count >= preferences.maxPerQuality) continue
+             }
++            val pair = stream.second.resolution to stream.second.quality
++            if (preferences.maxPerResolutionQuality > 0) {
++                val count = pairCounts[pair] ?: 0
++                if (count >= preferences.maxPerResolutionQuality) continue
++            }
+             resolutionCounts[stream.second.resolution] = (resolutionCounts[stream.second.resolution] ?: 0) + 1
+             qualityCounts[stream.second.quality] = (qualityCounts[stream.second.quality] ?: 0) + 1
++            pairCounts[pair] = (pairCounts[pair] ?: 0) + 1
+             result += stream
+         }
+         return result
+diff --git a/app/src/main/java/com/nuvio/tv/core/server/DebridFormatterWebPage.kt b/app/src/main/java/com/nuvio/tv/core/server/DebridFormatterWebPage.kt
+index 5197dd3..198a69b 100644
+--- a/app/src/main/java/com/nuvio/tv/core/server/DebridFormatterWebPage.kt
++++ b/app/src/main/java/com/nuvio/tv/core/server/DebridFormatterWebPage.kt
+@@ -333,6 +333,10 @@ object DebridFormatterWebPage {
+         <label for="maxPerQuality">${s(R.string.web_debrid_per_quality, "Per Quality").html()}</label>
+         <input id="maxPerQuality" type="number" min="0" max="100" inputmode="numeric">
+       </div>
++      <div class="field">
++        <label for="maxPerResolutionQuality">${s(R.string.web_debrid_per_resolution_quality, "Per Resolution and Quality").html()}</label>
++        <input id="maxPerResolutionQuality" type="number" min="0" max="100" inputmode="numeric">
++      </div>
+       <div class="field">
+         <label for="sizeMinGb">${s(R.string.web_debrid_min_size_gb, "Min Size GB").html()}</label>
+         <input id="sizeMinGb" type="number" min="0" max="100" inputmode="numeric">
+@@ -460,6 +464,7 @@ function collectPreferences(){
+     maxResults:numberValue('maxResults'),
+     maxPerResolution:numberValue('maxPerResolution'),
+     maxPerQuality:numberValue('maxPerQuality'),
++    maxPerResolutionQuality:numberValue('maxPerResolutionQuality'),
+     sizeMinGb:numberValue('sizeMinGb'),
+     sizeMaxGb:numberValue('sizeMaxGb'),
+     sortCriteria:sortCriteriaForPreset(document.getElementById('sortPreset').value),
+@@ -471,7 +476,7 @@ function collectPreferences(){
+ }
+ function applyPreferences(prefs){
+   const p=prefs||{};
+-  ['maxResults','maxPerResolution','maxPerQuality','sizeMinGb','sizeMaxGb'].forEach(id=>{document.getElementById(id).value=p[id]||0;});
++  ['maxResults','maxPerResolution','maxPerQuality','maxPerResolutionQuality','sizeMinGb','sizeMaxGb'].forEach(id=>{document.getElementById(id).value=p[id]||0;});
+   document.getElementById('sortPreset').value=presetForSortCriteria(p.sortCriteria);
+   groups.forEach(([id])=>setChecks(id,p[id]));
+   document.getElementById('requiredReleaseGroups').value=(p.requiredReleaseGroups||[]).join('\\n');
+diff --git a/app/src/main/java/com/nuvio/tv/data/local/DebridSettingsDataStore.kt b/app/src/main/java/com/nuvio/tv/data/local/DebridSettingsDataStore.kt
+index c24fa87..d9464f2 100644
+--- a/app/src/main/java/com/nuvio/tv/data/local/DebridSettingsDataStore.kt
++++ b/app/src/main/java/com/nuvio/tv/data/local/DebridSettingsDataStore.kt
+@@ -426,6 +426,7 @@ class DebridSettingsDataStore @Inject constructor(
+             maxResults = normalizeDebridStreamMaxResults(maxResults),
+             maxPerResolution = maxPerResolution.coerceIn(0, 100),
+             maxPerQuality = maxPerQuality.coerceIn(0, 100),
++            maxPerResolutionQuality = maxPerResolutionQuality.coerceIn(0, 100),
+             sizeMinGb = sizeMinGb.coerceIn(0, 100),
+             sizeMaxGb = sizeMaxGb.coerceIn(0, 100),
+             preferredResolutions = preferredResolutionsValue?.ifEmpty { DebridStreamResolution.defaultOrder } ?: DebridStreamResolution.defaultOrder,
+diff --git a/app/src/main/java/com/nuvio/tv/domain/model/DebridSettings.kt b/app/src/main/java/com/nuvio/tv/domain/model/DebridSettings.kt
+index 8c70ded..c66699f 100644
+--- a/app/src/main/java/com/nuvio/tv/domain/model/DebridSettings.kt
++++ b/app/src/main/java/com/nuvio/tv/domain/model/DebridSettings.kt
+@@ -93,6 +93,7 @@ data class DebridStreamPreferences(
+     val maxResults: Int = 0,
+     val maxPerResolution: Int = 0,
+     val maxPerQuality: Int = 0,
++    val maxPerResolutionQuality: Int = 0,
+     val sizeMinGb: Int = 0,
+     val sizeMaxGb: Int = 0,
+     val preferredResolutions: List<DebridStreamResolution> = DebridStreamResolution.defaultOrder,
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/settings/DebridSettingsScreen.kt b/app/src/main/java/com/nuvio/tv/ui/screens/settings/DebridSettingsScreen.kt
+index 04baf31..ea59fd0 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/settings/DebridSettingsScreen.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/settings/DebridSettingsScreen.kt
+@@ -347,6 +347,16 @@ fun DebridSettingsContent(
+                                 )
+                             }
+ 
++                            item(key = "debrid_per_resolution_quality_limit") {
++                                SettingsActionRow(
++                                    title = stringResource(R.string.debrid_stream_per_resolution_quality_limit_title),
++                                    subtitle = stringResource(R.string.debrid_stream_per_resolution_quality_limit_subtitle),
++                                    value = streamMaxResultsLabel(uiState.streamPreferences.maxPerResolutionQuality),
++                                    onClick = { activeStreamPicker = DebridStreamPicker.MAX_PER_RESOLUTION_QUALITY },
++                                    enabled = true
++                                )
++                            }
++
+                             item(key = "debrid_size_range") {
+                                 SettingsActionRow(
+                                     title = stringResource(R.string.debrid_stream_size_range_title),
+@@ -458,6 +468,14 @@ fun DebridSettingsContent(
+             },
+             onDismiss = { activeStreamPicker = null }
+         )
++        DebridStreamPicker.MAX_PER_RESOLUTION_QUALITY -> DebridMaxResultsDialog(
++            selectedValue = uiState.streamPreferences.maxPerResolutionQuality,
++            onSelected = { value ->
++                viewModel.setStreamPreferences(uiState.streamPreferences.copy(maxPerResolutionQuality = value))
++                activeStreamPicker = null
++            },
++            onDismiss = { activeStreamPicker = null }
++        )
+         DebridStreamPicker.SORT_MODE -> DebridSortModeDialog(
+             selectedValue = sortProfileFor(uiState.streamPreferences.sortCriteria),
+             onSelected = { value ->
+@@ -1627,6 +1645,7 @@ private enum class DebridStreamPicker {
+     MAX_RESULTS,
+     MAX_PER_RESOLUTION,
+     MAX_PER_QUALITY,
++    MAX_PER_RESOLUTION_QUALITY,
+     SORT_MODE,
+     SIZE_RANGE,
+     PREFERRED_RESOLUTIONS,
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 37112a5..203085e 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1492,7 +1492,9 @@
+     <string name="debrid_stream_per_resolution_limit_title">Per resolution limit</string>
+     <string name="debrid_stream_per_resolution_limit_subtitle">Cap repeated 2160p, 1080p, 720p results after sorting.</string>
+     <string name="debrid_stream_per_quality_limit_title">Per quality limit</string>
++    <string name="debrid_stream_per_resolution_quality_limit_title">Per resolution and quality limit</string>
+     <string name="debrid_stream_per_quality_limit_subtitle">Cap repeated BluRay, WEB-DL, REMUX results after sorting.</string>
++    <string name="debrid_stream_per_resolution_quality_limit_subtitle">Cap repeated results for each resolution and quality pair (for example 4K REMUX or 1080p WEB-DL) after sorting.</string>
+     <string name="debrid_stream_size_range_title">Size range</string>
+     <string name="debrid_stream_size_range_subtitle">Filter streams by file size.</string>
+     <string name="debrid_stream_resolutions_preferred">Preferred resolutions</string>
+@@ -3401,6 +3403,7 @@
+     <string name="web_debrid_stream_rules">Stream rules</string>
+     <string name="web_debrid_per_resolution">Per Resolution</string>
+     <string name="web_debrid_per_quality">Per Quality</string>
++    <string name="web_debrid_per_resolution_quality">Per Resolution and Quality</string>
+     <string name="web_debrid_min_size_gb">Min Size GB</string>
+     <string name="web_debrid_max_size_gb">Max Size GB</string>
+     <string name="web_debrid_restore_default">Restore Default</string>
